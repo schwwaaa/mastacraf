@@ -71,6 +71,14 @@ impl Ffmpeg {
         })
     }
 
+    /// True if this FFmpeg's `alimiter` can compensate its look-ahead delay
+    /// (`latency` option, FFmpeg 5.1 and later).
+    pub fn limiter_has_latency_option(&self) -> bool {
+        self.run(&["-hide_banner", "-h", "filter=alimiter"])
+            .map(|o| o.stdout.contains("latency") || o.stderr.contains("latency"))
+            .unwrap_or(false)
+    }
+
     /// Run and bail on non-zero exit.
     pub fn run_ok(&self, args: &[&str]) -> Result<FfmpegOutput> {
         let out = self.run(args)?;

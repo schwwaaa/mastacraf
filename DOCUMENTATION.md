@@ -35,7 +35,8 @@ It does not make aesthetic decisions. It applies the processing chain you define
 **What it does:**
 
 - Measures integrated loudness (LUFS), true peak, loudness range, RMS level, crest factor, dynamic range, DC offset, phase correlation, and spectral balance of your input file
-- Applies a configurable filter chain: high-pass, optional low-pass, optional compression, peak limiting, and two-pass EBU R128 loudness normalization
+- Applies a configurable filter chain: high-pass, optional low-pass, optional compression, gain to your EBU R128 loudness target, and an oversampled true-peak limiter
+- Checks the finished master against your targets and warns, on screen and in the report, if it missed
 - Outputs all files for a given track into a dedicated subfolder named after the track stem
 - Generates before/after spectrogram and waveform images
 - Writes a JSON report containing all measurements, the exact FFmpeg filter string used, and a delta between input and output
@@ -51,25 +52,26 @@ It does not make aesthetic decisions. It applies the processing chain you define
 
 ## How it works
 
-### The two-pass loudnorm process
+### How the loudness target is reached
 
-The core of every master run is FFmpeg's `loudnorm` filter, run twice.
+1. **Measure after the shaping filters.** The high-pass, low-pass and compressor change loudness, so mastacraf measures the loudness (EBU R128, using FFmpeg's `loudnorm` as a meter) of the signal *after* them. The gain needed is `target.lufs − measured`.
+2. **Gain, then a true-peak limiter.** The gain is applied with `volume`, then `alimiter` holds peaks just under `target.true_peak`. The limiter runs at 4× the sample rate (2× above 48 kHz), so it catches the peaks that form *between* samples on playback — true peaks — and not only the samples themselves.
+3. **Check and correct.** The whole chain is measured again. If limiting pulled the loudness off the target — typical of quiet music with sharp hits — mastacraf searches for the gain that lands on target (within 0.5 LU), measuring each try. Loudness doesn't always rise with gain: EBU R128 ignores blocks more than 10 LU below the average, so once loud hits are limited, quiet passages start to count and the measurement can briefly *fall*. The search brackets the target and halves the gap, which copes with that.
+4. **Render once, then verify.** The file is written once with the final chain, measured again, and any miss of more than 1 LU or any peak over the ceiling is reported as a warning.
 
-**Pass 1 (analysis):** The entire file is decoded and fed through loudnorm in measurement-only mode. No audio is written. The filter outputs a JSON block containing the file's measured integrated loudness (LUFS), true peak (dBTP), loudness range (LRA), and threshold.
+**Why not `loudnorm` itself?** Versions up to 0.1 ended the chain with `loudnorm` in "linear" mode, using measurements of the raw input. When the gain would push peaks over the ceiling, `loudnorm` quietly switched to its dynamic mode and could miss the target by 10 LU or more (a quiet track with clicks came out at −28 LUFS against −16). The new method never hands that decision to `loudnorm`, and always tells you how the master came out.
 
-**Pass 2 (processing):** The file is decoded again through the full filter chain. The loudnorm filter on this pass receives the measurements from pass 1 as parameters and applies a linear gain adjustment. Because it has the full-file measurements, it applies a precise, artifact-free gain change rather than estimating in real time.
-
-Single-pass loudnorm estimates and will overshoot or undershoot depending on material. Two-pass always hits the target.
+**Heavy limiting is reported.** If the limiter has to pull peaks down by more than 6 dB to reach the target, you get a warning: the target is reached, but sharp hits are flattened. Lower `target.lufs` or turn on the compressor if that's not what you want.
 
 ### Extended analysis passes
 
-After pass 1, the tool runs three additional FFmpeg passes to collect the extended analysis data:
+After the loudness measurement, the tool runs three additional FFmpeg passes to collect the extended analysis data:
 
 1. **`astats` pass:** Measures RMS level, peak level (for crest factor), and DC offset across the full file.
 2. **`aphasemeter` pass (stereo only):** Measures per-frame stereo phase correlation and averages it across the file.
 3. **Three band-energy passes:** Runs `volumedetect` on three bandpass-filtered versions of the signal (low/mid/high) to compute spectral balance and estimate the spectral centroid.
 
-These passes run sequentially. On a typical track they add 3–6 seconds of total analysis time beyond pass 1.
+These passes run sequentially. On a typical track they add 3–6 seconds. If one fails, the report shows `"extended": null` and the reason is printed; no made-up values are filled in.
 
 ### Filter chain execution
 
@@ -173,7 +175,7 @@ mastacraf master <INPUT> [OPTIONS]
 mastacraf analyze <INPUT> [OPTIONS]
 ```
 
-Runs full analysis: loudnorm pass 1 + extended passes (RMS, crest, phase, spectral balance). Prints all measurements to stdout. No audio written.
+Runs full analysis: the EBU R128 loudness measurement + extended passes (RMS, crest, phase, spectral balance). Prints all measurements to stdout. No audio written.
 
 | Flag / Arg        | Default | Description |
 |-------------------|---------|-------------|
@@ -213,12 +215,12 @@ mastacraf analyze track.wav
 
 Read every value in the output before touching a preset file. Specifically note:
 
-- **Integrated loudness** — how far the loudnorm gain will push the signal. If measured is −22 LUFS and target is −14, loudnorm adds 8 dB, which also raises the true peak by 8 dB. The limiter needs to handle whatever the new true peak becomes.
-- **Loudness range** — this is your floor for `target.lra`. If the measured LRA is 14 LU and you set `target.lra = 8`, loudnorm will compress 6 LU of dynamic range away with no warning. Set `target.lra` at or above the measured value.
+- **Integrated loudness** — how far the gain will push the signal. If measured is −22 LUFS and target is −14, mastacraf adds about 8 dB, which also raises the true peak by 8 dB. The limiter needs to handle whatever the new true peak becomes.
+- **Loudness range** — how much the level moves through the track. mastacraf doesn't squeeze it; compare it with the post-master value to see how much the limiter took.
 - **True peak** — tells you how aggressively the limiter will work. If measured TP is −0.3 dBTP and target is −1.0, the limiter is catching almost every peak and may introduce artifacts on transient material.
 - **Crest factor** — high (>18 dB) means very transient / dynamic material. The limiter attack should be slower (5–10ms) to preserve transient shape. Low (<8 dB) means dense material; fast attack (0.5–1ms) is fine.
 - **Phase correlation** — if this is below 0.3 or negative, there is a stereo phase issue in the mix. The master will not fix this. Address it at the mix stage before mastering.
-- **Spectral balance** — if 70%+ of energy is in the low band, the highpass setting is largely irrelevant to the sound but the loudnorm will be responding mostly to low-frequency energy. If the high band is dominant (noise, feedback material), the limiter may behave differently than expected.
+- **Spectral balance** — if 70%+ of energy is in the low band, the highpass setting is largely irrelevant to the sound but the loudness measurement will be responding mostly to low-frequency energy. If the high band is dominant (noise, feedback material), the limiter may behave differently than expected.
 
 ### Step 2: Decide where the file is going
 
@@ -282,13 +284,13 @@ The numbers are a verification tool, not the goal. Listen to the output. If it s
 ### `[target]`
 
 #### `lufs`
-Integrated loudness target in LUFS. The loudnorm filter adjusts the overall gain of the file to hit this value.  
+Integrated loudness target in LUFS. mastacraf sets the gain to hit this value within 0.5 LU and warns if the finished file is more than 1 LU off.  
 **Range:** −32.0 to −9.0 | **Default:** −16.0
 
 Lower values = quieter master with more headroom. The loudness target shifts the overall gain only — it does not affect relative dynamics within the track.
 
 #### `true_peak`
-Ceiling for intersample peaks in dBTP. Both the limiter and loudnorm enforce this value.  
+Ceiling for intersample peaks in dBTP. The oversampled limiter holds peaks 0.3 dB under it, leaving room for resampling and encoding; the finished file is checked against it.  
 **Range:** −3.0 to −0.1 | **Default:** −1.0
 
 Intersample peaks occur when a DAC reconstructs the waveform between samples. A file where no sample exceeds 0 dBFS can still clip on playback. Never set this to 0.0.
@@ -297,7 +299,7 @@ Intersample peaks occur when a DAC reconstructs the waveform between samples. A 
 Loudness range target in Loudness Units.  
 **Range:** 1.0 to 20.0 | **Default:** 11.0
 
-**This is the most important value to get right.** The loudnorm filter attempts to fit the material's dynamic range into this target. If the material's natural LRA exceeds the target, loudnorm compresses dynamics to make it fit, silently. Set at or above the measured LRA from `mastacraf analyze`.
+**Recorded, not enforced.** mastacraf changes overall gain and limits peaks; it never squeezes the loudness range to fit a number. LRA is measured before and after and shown in the report, so you can see what the limiter did. Set it to the range you expect (`mastacraf analyze` shows the input's) as a note for the report.
 
 ---
 
@@ -307,7 +309,7 @@ Loudness range target in Loudness Units.
 Removes all audio below this frequency.  
 **Range:** 0 (disabled) to 120.0 | **Default:** 20.0
 
-Content below 20 Hz is inaudible but contributes to energy measured by loudnorm and occupies limiter headroom. For abstract/noise music where sub-bass is compositional, lower this to 12 Hz. Set to 0 to disable entirely.
+Content below 20 Hz is inaudible but contributes to measured loudness and occupies limiter headroom. For abstract/noise music where sub-bass is compositional, lower this to 12 Hz. Set to 0 to disable entirely.
 
 #### `lowpass_hz`
 Removes all audio above this frequency.  
@@ -352,7 +354,7 @@ Fast release can cause pumping on dense material. Slow release is more transpare
 Gain added after compression.  
 **Range:** 0.0 to 24.0 | **Default:** 0.0
 
-The loudnorm stage after the compressor normalizes the final level regardless of this value. Makeup gain here effectively shifts the operating threshold, not the output level.
+The gain stage after the compressor sets the final level regardless of this value, because loudness is measured after the compressor. Makeup gain here has no effect on the output level.
 
 #### `knee_db`
 Transition zone width around the threshold.  
@@ -489,16 +491,18 @@ This is a rough diagnostic, not a precise metering tool. Use it to understand th
 ### Structure and order (fixed)
 
 ```
-highpass → lowpass → compressor → limiter → loudnorm
+highpass → lowpass → compressor → volume (gain) → 4× oversample → limiter → back to the input rate
 ```
 
-Built in `src/pipeline/process.rs`, function `build_filter_chain()`. Disabled stages are omitted entirely.
+Built in `src/pipeline/process.rs`, function `build_filter_chain()`. Disabled stages are omitted entirely; with the limiter off, the gain is held down so peaks stay under the ceiling and you are told how far below the target that leaves the master.
 
-### Example output (default preset)
+### Example output (default preset, 44.1 kHz input)
 
 ```
-highpass=f=20.0,alimiter=level_in=1:level_out=0.891251:limit=0.891251:attack=5.0:release=50.0:asc=1,loudnorm=I=-16.0:TP=-1.0:LRA=11.0:measured_I=-18.43:measured_LRA=14.2:measured_TP=-2.1:measured_thresh=-28.7:offset=0.0:linear=true:print_format=summary
+highpass=f=20.0,volume=4.63dB,aresample=176400,alimiter=limit=0.860994:attack=5.0:release=50.0:level=0:latency=1,aresample=44100
 ```
+
+`level=0` turns off alimiter's automatic output levelling, which would otherwise change the loudness after it was set. `latency=1` removes the limiter's look-ahead delay; it is left out on FFmpeg older than 5.1, which doesn't have it.
 
 ### Viewing the chain used
 
@@ -509,7 +513,7 @@ cat mastered/track/track_master_report.json | python3 -m json.tool | grep filter
 
 ### True peak conversion
 
-The limiter's `level_out` takes a linear amplitude value. The tool converts `target.true_peak` from dBTP automatically:
+The limiter's `limit` takes a linear amplitude value. The tool converts `target.true_peak` minus a 0.3 dB margin automatically:
 
 ```
 linear = 10 ^ (true_peak / 20)
@@ -597,7 +601,7 @@ FFmpeg filter complex:
 
 **Reading the stacked spectrogram:** Scan vertically at any time position. Frequency content, density, and brightness should be similar between top and bottom. A band that is brighter in the post (bottom) image means that frequency region gained energy. A band that is darker means it lost energy. Loudnorm adds only linear gain, so the overall brightness difference should be uniform — non-uniform differences indicate the compressor or limiter is shaping specific moments.
 
-**Reading the stacked waveform:** The envelope shape should be visually similar. If the post waveform envelope has a noticeably different shape than the pre waveform, the LRA target may be set too low and loudnorm is compressing dynamics.
+**Reading the stacked waveform:** The envelope shape should be visually similar. If the post waveform envelope has a noticeably different shape than the pre waveform, the limiter or compressor is working hard; check `limiter_peak_reduction_db` in the report.
 
 ---
 
@@ -613,16 +617,16 @@ FFmpeg filter complex:
 **Interpreting the diff spectrogram:**
 
 - **Black / near-black regions** — no change. The mastering pipeline made no audible difference to those frequencies at those moments.
-- **Bright regions** — significant change. This could be the limiter attenuating a transient peak, the loudnorm gain change affecting a loud section, or the compressor engaging.
+- **Bright regions** — significant change. This could be the limiter attenuating a transient peak, the gain change affecting a loud section, or the compressor engaging.
 - **Hue in bright regions** — because the diff is computed from the original spectrogram pixels (which use hue to encode frequency energy direction), the color in changed regions carries spectral meaning. A yellow-tinted bright region indicates high-frequency energy increased. A blue-tinted region indicates it decreased. A region that goes from dark to bright with a shift in hue means both the level and spectral character of that moment changed.
 
 **Interpreting the diff waveform:**
 
 - Shows a bright amplitude-difference trace on a black background
 - Areas where the waveform envelope changed appear as bright horizontal bands
-- If the diff waveform shows dense bright content across the entire track, the gain change was large and uniform (expected from loudnorm)
+- If the diff waveform shows dense bright content across the entire track, the gain change was large and uniform (expected from the gain stage)
 - If the diff waveform shows isolated bright spikes, the limiter was catching specific transient peaks
-- If the diff waveform is almost entirely black after a small uniform brightness: loudnorm applied a clean linear gain change with no dynamic processing — the ideal outcome
+- If the diff waveform is almost entirely black after a small uniform brightness: a clean gain change with no dynamic processing — the ideal outcome
 
 ---
 
@@ -661,7 +665,10 @@ Written to `<out_dir>/<stem>/<stem><suffix>_report.json`. Contains:
     }
   },
   "post_analysis": { ... same structure ... },
-  "filter_chain": "highpass=f=20.0,alimiter=...,loudnorm=...",
+  "filter_chain": "highpass=f=20.0,volume=2.43dB,aresample=176400,alimiter=...,aresample=44100",
+  "gain_db": 2.43,
+  "limiter_peak_reduction_db": 0.0,
+  "warnings": [],
   "delta": {
     "lufs_change": 2.4,
     "true_peak_change": 1.8,
@@ -827,16 +834,19 @@ FFmpeg is not in `$PATH` and not bundled next to the binary. Install it or copy 
 `presets/name.toml` does not exist in any search directory. Run `mastacraf presets` to see what is found. Confirm you are running from the directory containing `./presets/`.
 
 **Post-master LRA is much lower than pre-master LRA**  
-`target.lra` is set below the measured LRA. Loudnorm is compressing dynamics to fit. Raise `target.lra` to at or above the measured value and re-run.
+The limiter is working hard (see `limiter_peak_reduction_db` in the report), or the compressor is on. Lower `target.lufs`, or loosen the compressor, and re-run.
+
+**A warning says loudness missed the target or the limiter is working hard**  
+Read the `warnings` list in the report. A loudness miss means the search couldn't land within range (for example, the gain hit its +40 dB limit on near-silent material). Heavy limiting means the target was reached by flattening peaks; lower `target.lufs` for a more natural result.
 
 **Phase correlation is negative or very low**  
 There is a stereo phase issue in the mix. The mastering pipeline does not address phase problems. Fix at the mix stage before mastering.
 
 **Extended analysis section is missing from output**  
-The extended analysis passes run after loudnorm pass 1. If they fail (FFmpeg version missing a filter, or a very short file), the tool continues and marks extended analysis as absent. Run with `--verbose` to see which pass failed and why.
+If an extended analysis pass fails (FFmpeg version missing a filter, or a very short file), the tool prints why, continues, and the report shows `"extended": null`. Run with `--verbose` to see the FFmpeg commands.
 
 **Output louder or quieter than expected**  
-Check the JSON report `delta.lufs_change`. If it does not match `target.lufs - pre_analysis.integrated_lufs`, the pass-1 measurements were not correctly parsed. Run with `--verbose` and inspect the raw loudnorm JSON in the FFmpeg stderr output.
+Check `warnings` and `gain_db` in the JSON report. `gain_db` is set from loudness measured *after* the high-pass and compressor, so it won't always equal `target.lufs − pre_analysis.integrated_lufs`. Run with `--verbose` to see every FFmpeg command.
 
 **Spectrogram or waveform images missing**  
 Requires FFmpeg compiled with `lavfi` virtual device support. Verify: `ffmpeg -filters | grep showspectrum`. Missing = your FFmpeg build is minimal. Install a full build.

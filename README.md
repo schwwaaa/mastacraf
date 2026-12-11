@@ -10,6 +10,22 @@
 
 ## Install
 
+### Download (no Rust needed)
+
+Get the program for your computer from [Releases](https://github.com/schwwaaa/mastacraf/releases):
+`mastacraf-macos-arm64` (Apple silicon), `mastacraf-macos-x64` (Intel Mac), `mastacraf-windows-x64.exe`, or `mastacraf-linux-x64`.
+You still need FFmpeg (`brew install ffmpeg` on a Mac), either on your PATH or in the same folder as `mastacraf`.
+
+On macOS, in Terminal, in the folder you downloaded to:
+
+```sh
+xattr -d com.apple.quarantine mastacraf-macos-arm64
+chmod +x mastacraf-macos-arm64
+./mastacraf-macos-arm64 --help
+```
+
+### Build from source
+
 **Prerequisites:** Rust toolchain + FFmpeg on your PATH.
 
 ```sh
@@ -24,7 +40,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 **Build:**
 
 ```sh
-git clone <your repo>
+git clone https://github.com/schwwaaa/mastacraf.git
 cd mastacraf
 cargo build --release
 # Binary: ./target/release/mastacraf
@@ -74,28 +90,42 @@ mastacraf preset noise       # dump noise.toml to stdout
 
 ## Output
 
-For each mastered track you get:
+Each track gets its own folder inside `mastered/` (or the folder you give with `-o`):
 
 ```
 mastered/
-  track_master.wav             # mastered file
-  track_pre_spectrogram.png    # input spectrogram
-  track_pre_waveform.png       # input waveform
-  track_post_spectrogram.png   # output spectrogram
-  track_post_waveform.png      # output waveform
-  track_master_report.json     # full mastering report
+  track/
+    track_master.wav              # mastered file
+    track_master_report.json      # full mastering report
+    pre_spectrogram.png           # input spectrogram
+    pre_waveform.png              # input waveform
+    post_spectrogram.png          # output spectrogram
+    post_waveform.png             # output waveform
+    compare_spectrogram.png       # input above output
+    compare_waveform.png
+    diff_spectrogram.png          # what changed
+    diff_waveform.png
 ```
 
 The JSON report contains all loudness measurements, the exact filter chain
-used, pre/post comparison, and preset settings — so a master is reproducible.
+used, the gain and how hard the limiter worked, pre/post comparison, and preset
+settings — so a master is reproducible.
+
+**Every master is checked.** If the result is more than 1 LU off the LUFS target,
+over the true-peak ceiling, or the limiter had to flatten peaks by more than 6 dB,
+you get a warning on screen and in the report's `warnings` list.
 
 ---
 
 ## Presets
 
-Presets live in `./presets/` (relative to your working directory). Copy and
-modify any `.toml` file to create a new preset. Run `mastacraf presets` to
-confirm it's found.
+mastacraf looks for presets in three places, in order: `./presets/` (your
+working directory), `presets/` next to the `mastacraf` program, and your config
+folder (`~/Library/Application Support/mastacraf/presets/` on macOS,
+`~/.config/mastacraf/presets/` on Linux, `%APPDATA%\mastacraf\presets\` on
+Windows). Keep your personal presets in the config folder so they work from any
+directory and stay out of the repository. Run `mastacraf presets` to confirm
+one is found.
 
 Included presets:
 
@@ -104,6 +134,7 @@ Included presets:
 | `default` | −16.0 | −1 dBTP| 11 LU | General experimental / abstract      |
 | `noise`   | −20.0 | −0.5   | 18 LU | Harsh noise / power electronics      |
 | `film`    | −23.0 | −2.0   | 20 LU | Film scoring / cinematic / broadcast |
+| `office`  | −18.0 | −1.0   | 20 LU | Drone / sparse, slow-moving material |
 
 Create as many as you need. The preset system is designed for per-aesthetic
 tuning — you might have `ambient.toml`, `drone.toml`, `release.toml`, etc.

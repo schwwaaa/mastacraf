@@ -77,7 +77,7 @@ impl AudioAnalysis {
     }
 }
 
-// ── loudnorm pass-1 types (internal) ─────────────────────────────────────────
+// ── Loudness measurement (EBU R128 via loudnorm's analysis pass) ──────────────
 
 #[derive(Debug, Deserialize)]
 pub struct LoudnormJson {
@@ -85,77 +85,83 @@ pub struct LoudnormJson {
     pub input_tp:     String,
     pub input_lra:    String,
     pub input_thresh: String,
-    #[serde(default)]
-    pub target_offset: String,
 }
 
-/// Values passed to loudnorm pass 2
-#[derive(Debug, Clone)]
-pub struct Measured {
-    pub i:      f32,
-    pub tp:     f32,
-    pub lra:    f32,
-    pub thresh: f32,
-    pub offset: f32,
+/// EBU R128 measurements of a signal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Loudness {
+    pub integrated_lufs:   f32,
+    pub true_peak_dbtp:    f32,
+    pub loudness_range_lu: f32,
+    pub threshold_lufs:    f32,
 }
 
-impl From<&LoudnormJson> for Measured {
-    fn from(j: &LoudnormJson) -> Self {
-        Measured {
-            i:      j.input_i.parse().unwrap_or(-23.0),
-            tp:     j.input_tp.parse().unwrap_or(-3.0),
-            lra:    j.input_lra.parse().unwrap_or(7.0),
-            thresh: j.input_thresh.parse().unwrap_or(-33.0),
-            offset: j.target_offset.parse().unwrap_or(0.0),
-        }
+/// Parse one loudnorm value. "-inf" (digital silence) is a real answer;
+/// anything else that isn't a number is an error, never a made-up default.
+fn parse_measure(name: &str, value: &str) -> Result<f32> {
+    let v = value.trim();
+    if v == "-inf" { return Ok(f32::NEG_INFINITY); }
+    if v == "inf" || v == "+inf" { return Ok(f32::INFINITY); }
+    v.parse::<f32>()
+        .with_context(|| format!("FFmpeg reported {name} as {v:?}, which is not a number"))
+}
+
+impl TryFrom<&LoudnormJson> for Loudness {
+    type Error = anyhow::Error;
+    fn try_from(j: &LoudnormJson) -> Result<Self> {
+        Ok(Loudness {
+            integrated_lufs:   parse_measure("integrated loudness", &j.input_i)?,
+            true_peak_dbtp:    parse_measure("true peak", &j.input_tp)?,
+            loudness_range_lu: parse_measure("loudness range", &j.input_lra)?,
+            threshold_lufs:    parse_measure("threshold", &j.input_thresh)?,
+        })
     }
 }
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
-pub fn analyze(ffmpeg: &Ffmpeg, input: &Path, verbose: bool) -> Result<(AudioAnalysis, Measured)> {
+pub fn analyze(ffmpeg: &Ffmpeg, input: &Path, verbose: bool) -> Result<AudioAnalysis> {
     let probe    = probe_file(ffmpeg, input, verbose)?;
-    let (_, measured) = loudnorm_pass1(ffmpeg, input, -16.0, -1.0, 11.0, verbose)?;
-    let extended = run_extended_analysis(ffmpeg, input, probe.channels, verbose).ok();
+    let loudness = measure_loudness(ffmpeg, input, "", verbose)?;
+    let extended = match run_extended_analysis(ffmpeg, input, probe.channels, verbose) {
+        Ok(e) => Some(e),
+        Err(e) => {
+            // Reported, not hidden: the report will show `extended: null`.
+            eprintln!("  extended analysis unavailable: {e:#}");
+            None
+        }
+    };
 
-    let analysis = AudioAnalysis {
-        integrated_lufs:   measured.i,
-        true_peak_dbtp:    measured.tp,
-        loudness_range_lu: measured.lra,
-        threshold_lufs:    measured.thresh,
+    Ok(AudioAnalysis {
+        integrated_lufs:   loudness.integrated_lufs,
+        true_peak_dbtp:    loudness.true_peak_dbtp,
+        loudness_range_lu: loudness.loudness_range_lu,
+        threshold_lufs:    loudness.threshold_lufs,
         duration_secs:     probe.duration,
         sample_rate:       probe.sample_rate,
         channels:          probe.channels,
         bit_depth:         probe.bit_depth,
         codec:             probe.codec,
         extended,
-    };
-
-    Ok((analysis, measured))
+    })
 }
 
-pub fn loudnorm_pass1(
-    ffmpeg:      &Ffmpeg,
-    input:       &Path,
-    target_lufs: f32,
-    target_tp:   f32,
-    target_lra:  f32,
-    verbose:     bool,
-) -> Result<(LoudnormJson, Measured)> {
+/// Measure the loudness of `input` after an optional filter chain.
+/// The target values given to loudnorm don't affect its measurements.
+pub fn measure_loudness(ffmpeg: &Ffmpeg, input: &Path, chain: &str, verbose: bool) -> Result<Loudness> {
     let input_str = input.to_str().unwrap_or("");
-    let filter    = format!(
-        "loudnorm=I={target_lufs}:TP={target_tp}:LRA={target_lra}:print_format=json"
-    );
+    let meter     = "loudnorm=I=-16:TP=-1:LRA=11:print_format=json";
+    let filter    = if chain.is_empty() { meter.to_string() } else { format!("{chain},{meter}") };
 
     let out = ffmpeg.run_verbose(
-        &["-hide_banner", "-i", input_str, "-af", &filter, "-f", "null", NULL_DEV],
+        &["-hide_banner", "-nostats", "-i", input_str, "-af", &filter, "-f", "null", NULL_DEV],
         verbose,
     )?;
 
-    let json     = parse_loudnorm_json(&out.stderr)?;
-    let measured = Measured::from(&json);
-    Ok((json, measured))
+    let json = parse_loudnorm_json(&out.stderr)?;
+    Loudness::try_from(&json)
 }
+
 
 // ── Extended analysis ─────────────────────────────────────────────────────────
 
@@ -167,7 +173,7 @@ fn run_extended_analysis(
 ) -> Result<ExtendedAnalysis> {
     let (rms_dbfs, dc_offset, crest_factor_db) = run_astats(ffmpeg, input, verbose)?;
     let phase_correlation = if channels >= 2 {
-        run_phase_meter(ffmpeg, input, verbose).ok()
+        Some(run_phase_meter(ffmpeg, input, verbose).context("phase correlation")?)
     } else {
         None
     };
@@ -196,52 +202,21 @@ fn run_extended_analysis(
 
 fn run_astats(ffmpeg: &Ffmpeg, input: &Path, verbose: bool) -> Result<(f32, f32, f32)> {
     let input_str = input.to_str().unwrap_or("");
-
-    // astats with metadata output — we redirect the metadata log to stderr via
-    // ametadata=print, then discard the audio to /dev/null.
-    // -f null forces audio decoding without video.
-    let filter = "astats=metadata=1:reset=0,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-";
-
     let out = ffmpeg.run_verbose(
-        &["-hide_banner", "-i", input_str, "-af", filter, "-f", "null", NULL_DEV],
+        &["-hide_banner", "-nostats", "-i", input_str, "-af", "astats", "-f", "null", NULL_DEV],
         verbose,
-    );
-
-    // astats prints to stderr even on success; a non-zero exit is normal for null muxer
-    let stderr = match out {
-        Ok(o)  => o.stderr,
-        Err(_) => ffmpeg.run(&["-hide_banner", "-i", input_str, "-af", filter, "-f", "null", NULL_DEV])?.stderr,
-    };
-
-    // Fall back to a second simpler pass that always works
-    run_astats_simple(ffmpeg, input, verbose)
-        .or_else(|_| parse_astats_from_stderr(&stderr))
+    )?;
+    parse_astats_from_stderr(&out.stderr)
 }
 
-fn run_astats_simple(ffmpeg: &Ffmpeg, input: &Path, verbose: bool) -> Result<(f32, f32, f32)> {
-    let input_str = input.to_str().unwrap_or("");
-    // Use volumedetect for a reliable RMS proxy (mean_volume), combined with
-    // astats for DC and crest
-    let filter = "astats=metadata=1:reset=0";
-
-    let out = ffmpeg.run_verbose(
-        &["-hide_banner", "-i", input_str, "-af", filter, "-f", "null", NULL_DEV],
-        verbose,
-    );
-
-    let stderr = match out {
-        Ok(o)  => o.stderr,
-        Err(_) => ffmpeg.run(&["-hide_banner", "-i", input_str, "-af", filter, "-f", "null", NULL_DEV])?.stderr,
-    };
-
-    parse_astats_from_stderr(&stderr)
-}
-
+/// Read RMS, DC offset and peak from astats' "Overall" summary.
+/// A value that can't be read is an error, not a default.
 fn parse_astats_from_stderr(stderr: &str) -> Result<(f32, f32, f32)> {
-    let rms_dbfs      = parse_astats_value(stderr, "RMS level").unwrap_or(-20.0);
-    let dc_offset     = parse_astats_value(stderr, "DC offset").unwrap_or(0.0);
-    let peak_dbfs     = parse_astats_value(stderr, "Peak level").unwrap_or(-1.0);
-    let crest_factor  = (peak_dbfs - rms_dbfs).max(0.0);
+    let overall = stderr.rfind("Overall").map(|i| &stderr[i..]).unwrap_or(stderr);
+    let rms_dbfs  = parse_astats_value(overall, "RMS level").context("astats gave no RMS level")?;
+    let dc_offset = parse_astats_value(overall, "DC offset").context("astats gave no DC offset")?;
+    let peak_dbfs = parse_astats_value(overall, "Peak level").context("astats gave no peak level")?;
+    let crest_factor = (peak_dbfs - rms_dbfs).max(0.0);
 
     Ok((rms_dbfs, dc_offset, crest_factor))
 }
@@ -253,6 +228,7 @@ fn parse_astats_value(stderr: &str, key: &str) -> Option<f32> {
             //   "RMS level dB:              -18.3"
             //   "lavfi.astats.Overall.RMS_level=-18.3"
             if let Some(val) = line.split_whitespace().last() {
+                if val == "-inf" { return Some(f32::NEG_INFINITY); }
                 if let Ok(f) = val.parse::<f32>() {
                     return Some(f);
                 }
@@ -272,34 +248,31 @@ fn parse_astats_value(stderr: &str, key: &str) -> Option<f32> {
 fn run_phase_meter(ffmpeg: &Ffmpeg, input: &Path, verbose: bool) -> Result<f32> {
     let input_str = input.to_str().unwrap_or("");
 
-    // aphasemeter outputs per-frame phase values to stderr via metadata
+    // aphasemeter tags each audio frame with its phase; ametadata prints the
+    // tags to the file "-", which is STDOUT (earlier versions read stderr and
+    // so never found any values).
     let filter = "aphasemeter=video=0,ametadata=print:key=lavfi.aphasemeter.phase:file=-";
 
     let out = ffmpeg.run_verbose(
-        &["-hide_banner", "-i", input_str, "-af", filter, "-f", "null", NULL_DEV],
+        &["-hide_banner", "-nostats", "-i", input_str, "-af", filter, "-f", "null", NULL_DEV],
         verbose,
-    );
+    )?;
 
-    let stderr = match out {
-        Ok(o)  => o.stderr,
-        Err(_) => ffmpeg.run(&["-hide_banner", "-i", input_str, "-af", filter, "-f", "null", NULL_DEV])?.stderr,
-    };
+    parse_phase_values(&out.stdout)
+}
 
-    // Collect all phase values and average them
-    let values: Vec<f32> = stderr.lines()
-        .filter(|l| l.contains("aphasemeter.phase") || l.contains("phase="))
-        .filter_map(|l| {
-            l.split('=').last()
-                .and_then(|v| v.trim().parse::<f32>().ok())
-        })
+/// Average the `lavfi.aphasemeter.phase=` values printed by ametadata.
+fn parse_phase_values(text: &str) -> Result<f32> {
+    let values: Vec<f32> = text.lines()
+        .filter_map(|l| l.trim().strip_prefix("lavfi.aphasemeter.phase="))
+        .filter_map(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
         .collect();
 
     if values.is_empty() {
         bail!("No phase values extracted");
     }
-
-    let avg = values.iter().sum::<f32>() / values.len() as f32;
-    Ok(avg)
+    Ok(values.iter().sum::<f32>() / values.len() as f32)
 }
 
 // ── Spectral band energy + centroid ──────────────────────────────────────────
@@ -315,9 +288,9 @@ fn run_spectral_stats(
     // We measure RMS of each band via volumedetect which prints mean_volume.
     // We run three separate passes to keep the filter graphs simple.
 
-    let low_rms  = measure_band_rms(ffmpeg, input_str, "lowpass=f=250",             verbose).unwrap_or(-40.0);
-    let mid_rms  = measure_band_rms(ffmpeg, input_str, "highpass=f=250,lowpass=f=4000", verbose).unwrap_or(-40.0);
-    let high_rms = measure_band_rms(ffmpeg, input_str, "highpass=f=4000",           verbose).unwrap_or(-40.0);
+    let low_rms  = measure_band_rms(ffmpeg, input_str, "lowpass=f=250",                  verbose).context("low band")?;
+    let mid_rms  = measure_band_rms(ffmpeg, input_str, "highpass=f=250,lowpass=f=4000", verbose).context("mid band")?;
+    let high_rms = measure_band_rms(ffmpeg, input_str, "highpass=f=4000",                verbose).context("high band")?;
 
     // Convert dBFS to linear energy for ratio calculation
     let low_lin  = db_to_linear(low_rms);
@@ -348,17 +321,12 @@ fn run_spectral_stats(
 
 fn measure_band_rms(ffmpeg: &Ffmpeg, input_str: &str, filter: &str, verbose: bool) -> Result<f32> {
     let full_filter = format!("{},volumedetect", filter);
-    let out = ffmpeg.run_verbose(
-        &["-hide_banner", "-i", input_str, "-af", &full_filter, "-f", "null", NULL_DEV],
+    let stderr = ffmpeg.run_verbose(
+        &["-hide_banner", "-nostats", "-i", input_str, "-af", &full_filter, "-f", "null", NULL_DEV],
         verbose,
-    );
+    )?.stderr;
 
-    let stderr = match out {
-        Ok(o)  => o.stderr,
-        Err(_) => ffmpeg.run(&["-hide_banner", "-i", input_str, "-af", &full_filter, "-f", "null", NULL_DEV])?.stderr,
-    };
-
-    // volumedetect prints: "mean_volume: -18.3 dB"
+    // volumedetect prints: "mean_volume: -18.3 dB" (or "-inf dB" for silence)
     for line in stderr.lines() {
         if line.contains("mean_volume") {
             for part in line.split_whitespace() {
@@ -387,19 +355,22 @@ struct ProbeData {
 
 fn probe_file(ffmpeg: &Ffmpeg, input: &Path, verbose: bool) -> Result<ProbeData> {
     let input_str = input.to_str().unwrap_or("");
-    let out = ffmpeg.run_verbose(
-        &["-hide_banner", "-i", input_str, "-f", "null", NULL_DEV],
-        verbose,
-    );
-    let stderr = match out {
-        Ok(o)  => o.stderr,
-        Err(_) => ffmpeg.run(&["-hide_banner", "-i", input_str, "-f", "null", NULL_DEV])?.stderr,
-    };
+    // `ffmpeg -i file` with no output prints the stream header and exits with
+    // an error ("At least one output file must be specified"); the header is
+    // all we need, so the file isn't decoded.
+    if verbose {
+        use colored::Colorize;
+        println!("  {} {} -hide_banner -i {input_str}", "→".dimmed(), ffmpeg.path.display().to_string().dimmed());
+    }
+    let stderr = ffmpeg.run(&["-hide_banner", "-i", input_str])?.stderr;
+    if !stderr.contains("Audio:") {
+        bail!("No audio stream found in {}:\n{}", input.display(), stderr.trim());
+    }
 
     Ok(ProbeData {
         duration:    parse_duration(&stderr).unwrap_or(0.0),
-        sample_rate: parse_sample_rate(&stderr).unwrap_or(44100),
-        channels:    parse_channels(&stderr).unwrap_or(2),
+        sample_rate: parse_sample_rate(&stderr).context("could not read the input's sample rate")?,
+        channels:    parse_channels(&stderr).context("could not read the input's channel count")?,
         bit_depth:   parse_bit_depth(&stderr),
         codec:       parse_codec(&stderr).unwrap_or_else(|| "unknown".into()),
     })
@@ -459,6 +430,9 @@ fn parse_channels(stderr: &str) -> Option<u32> {
                 if p.contains("5.1") { return Some(6); }
                 if p.contains("7.1") { return Some(8); }
                 if p.contains("quad") { return Some(4); }
+                if let Some(n) = p.strip_suffix(" channels").and_then(|n| n.trim().parse().ok()) {
+                    return Some(n);
+                }
             }
         }
     }
@@ -494,4 +468,53 @@ fn parse_codec(stderr: &str) -> Option<String> {
         }
     }
     None
+}
+
+// ── Tests (no FFmpeg needed) ──────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loudnorm_values_parse_and_bad_values_fail() {
+        let ok = LoudnormJson { input_i: "-23.4".into(), input_tp: "-1.2".into(), input_lra: "7.0".into(), input_thresh: "-33.6".into() };
+        let l = Loudness::try_from(&ok).unwrap();
+        assert_eq!(l.integrated_lufs, -23.4);
+        let silent = LoudnormJson { input_i: "-inf".into(), ..ok };
+        assert_eq!(Loudness::try_from(&silent).unwrap().integrated_lufs, f32::NEG_INFINITY);
+        let bad = LoudnormJson { input_i: "nan?".into(), input_tp: "x".into(), input_lra: "".into(), input_thresh: "".into() };
+        assert!(Loudness::try_from(&bad).is_err(), "unparseable values must not become defaults");
+    }
+
+    #[test]
+    fn loudnorm_json_is_found_in_stderr() {
+        let stderr = "size=N/A time=00:00:01\n[Parsed_loudnorm_0 @ 0x1]\n{\n\t\"input_i\" : \"-20.00\",\n\t\"input_tp\" : \"-0.90\",\n\t\"input_lra\" : \"2.10\",\n\t\"input_thresh\" : \"-30.10\",\n\t\"target_offset\" : \"0.00\"\n}\n";
+        let j = parse_loudnorm_json(stderr).unwrap();
+        assert_eq!(j.input_tp, "-0.90");
+    }
+
+    #[test]
+    fn astats_overall_section_is_used() {
+        let stderr = "[Parsed_astats_0] Channel: 1\n RMS level dB: -10.0\n Peak level dB: -1.0\n DC offset: 0.5\n\
+                      [Parsed_astats_0] Overall\n DC offset: 0.000100\n Peak level dB: -3.0\n RMS level dB: -21.0\n";
+        let (rms, dc, crest) = parse_astats_from_stderr(stderr).unwrap();
+        assert_eq!((rms, dc, crest), (-21.0, 0.0001, 18.0));
+        assert!(parse_astats_from_stderr("nothing useful").is_err(), "missing values must be errors");
+    }
+
+    #[test]
+    fn phase_values_are_averaged_from_stdout() {
+        let stdout = "frame:0    pts:0       pts_time:0\nlavfi.aphasemeter.phase=1.000000\n\
+                      frame:1    pts:1024    pts_time:0.02\nlavfi.aphasemeter.phase=0.500000\n";
+        assert_eq!(parse_phase_values(stdout).unwrap(), 0.75);
+        assert!(parse_phase_values("").is_err());
+    }
+
+    #[test]
+    fn channel_layouts() {
+        assert_eq!(parse_channels("Stream #0:0: Audio: pcm_s16le, 44100 Hz, stereo, s16"), Some(2));
+        assert_eq!(parse_channels("Stream #0:0: Audio: pcm_s16le, 44100 Hz, mono, s16"), Some(1));
+        assert_eq!(parse_channels("Stream #0:0: Audio: pcm_s24le, 48000 Hz, 3 channels, s32"), Some(3));
+    }
 }

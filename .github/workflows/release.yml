@@ -1,0 +1,53 @@
+# Builds mastacraf for macOS (Apple silicon and Intel), Windows and Linux, and
+# publishes them as a GitHub Release when a version tag is pushed:
+#   git tag v0.2.0 && git push origin v0.2.0
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: macos-latest,   target: aarch64-apple-darwin,     asset: mastacraf-macos-arm64 }
+          - { os: macos-latest,   target: x86_64-apple-darwin,      asset: mastacraf-macos-x64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc,   asset: mastacraf-windows-x64.exe }
+          - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu, asset: mastacraf-linux-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Rename for the release
+        shell: bash
+        run: |
+          src=target/${{ matrix.target }}/release/mastacraf
+          [ -f "$src.exe" ] && src="$src.exe"
+          mkdir -p out && cp "$src" "out/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: out/${{ matrix.asset }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" out/* \
+            --title "mastacraf ${{ github.ref_name }}" \
+            --notes "Command-line programs for macOS (Apple silicon and Intel), Windows and Linux. Not signed yet. FFmpeg is required: install it (macOS: brew install ffmpeg) or put it in the same folder. See the README's Install section for first-run steps on macOS."

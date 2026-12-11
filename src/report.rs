@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::config::Preset;
 use crate::pipeline::analyze::AudioAnalysis;
+use crate::pipeline::process::Plan;
 
 #[derive(Serialize)]
 struct MasteringReport<'a> {
@@ -15,6 +16,12 @@ struct MasteringReport<'a> {
     pre_analysis:  &'a AudioAnalysis,
     post_analysis: &'a AudioAnalysis,
     filter_chain:  &'a str,
+    /// Gain applied before the limiter (dB).
+    gain_db:       f32,
+    /// How far the limiter had to pull peaks down (dB); 0 when idle.
+    limiter_peak_reduction_db: f32,
+    /// Empty when the master hit its targets. Anything here needs a look.
+    warnings:      &'a [String],
     delta:         Delta,
 }
 
@@ -34,7 +41,8 @@ pub fn write_json(
     preset:       &Preset,
     pre:          &AudioAnalysis,
     post:         &AudioAnalysis,
-    filter_chain: &str,
+    plan:         &Plan,
+    warnings:     &[String],
 ) -> Result<()> {
     let crest_change = pre.extended.as_ref()
         .zip(post.extended.as_ref())
@@ -47,7 +55,10 @@ pub fn write_json(
         preset,
         pre_analysis:  pre,
         post_analysis: post,
-        filter_chain,
+        filter_chain: &plan.filter_chain,
+        gain_db: plan.gain_db,
+        limiter_peak_reduction_db: plan.limiter_reduction_db,
+        warnings,
         delta: Delta {
             lufs_change:         post.integrated_lufs   - pre.integrated_lufs,
             true_peak_change:    post.true_peak_dbtp    - pre.true_peak_dbtp,

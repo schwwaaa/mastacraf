@@ -2,7 +2,7 @@ pub mod analyze;
 pub mod process;
 pub mod visualize;
 
-use anyhow::{Context, Result};
+use anyhow::Context;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::path::PathBuf;
@@ -51,7 +51,7 @@ pub fn run_master(args: MasterArgs) -> anyhow::Result<()> {
 
     // Step 1: Pre-analysis
     let step = spinner("Analyzing input…");
-    let (pre_analysis, measured) = analyze::analyze(&ffmpeg, &args.input, args.verbose)?;
+    let pre_analysis = analyze::analyze(&ffmpeg, &args.input, args.verbose)?;
     step.finish_and_clear();
     print_analysis_summary("pre-master", &pre_analysis);
 
@@ -84,19 +84,46 @@ pub fn run_master(args: MasterArgs) -> anyhow::Result<()> {
     let out_name = format!("{}{}.{}", stem, args.suffix, ext);
     let out_path = out_dir.join(&out_name);
 
-    // Step 4: Process
+    // Step 4: Plan — measure, set gain, correct for limiting
+    let step = spinner("Setting gain…");
+    let ctx = process::ChainContext {
+        input_sample_rate: pre_analysis.sample_rate,
+        limiter_latency:   ffmpeg.limiter_has_latency_option(),
+    };
+    let plan = process::plan(&ffmpeg, &args.input, &preset, ctx, args.verbose)?;
+    step.finish_and_clear();
+    println!(
+        "  {} gain {:+.1} dB, limiter {}",
+        "✓".green(),
+        plan.gain_db,
+        if !preset.limiter.enabled { "off".to_string() }
+        else if plan.limiter_reduction_db > 0.0 { format!("reducing peaks by up to {:.1} dB", plan.limiter_reduction_db) }
+        else { "idle (peaks already under the ceiling)".to_string() },
+    );
+
+    // Step 5: Render
     let step = spinner("Mastering…");
-    let result = process::run_process(
-        &ffmpeg, &args.input, &out_path, &preset, &measured, args.verbose,
-    )?;
+    process::render(&ffmpeg, &args.input, &out_path, &preset, &plan, args.verbose)?;
     step.finish_and_clear();
     println!("  {} mastered: {}", "✓".green(), out_path.file_name().unwrap_or_default().to_string_lossy());
 
-    // Step 5: Post-analysis
+    // Step 6: Post-analysis and check against the targets
     let step = spinner("Verifying output…");
-    let (post_analysis, _) = analyze::analyze(&ffmpeg, &out_path, false)?;
+    let post_analysis = analyze::analyze(&ffmpeg, &out_path, false)?;
     step.finish_and_clear();
     print_analysis_summary("post-master", &post_analysis);
+
+    let mut warnings = plan.warnings.clone();
+    warnings.extend(process::check_result(&preset, &analyze::Loudness {
+        integrated_lufs:   post_analysis.integrated_lufs,
+        true_peak_dbtp:    post_analysis.true_peak_dbtp,
+        loudness_range_lu: post_analysis.loudness_range_lu,
+        threshold_lufs:    post_analysis.threshold_lufs,
+    }));
+    for w in &warnings {
+        println!("  {} {}", "⚠".yellow().bold(), w.yellow());
+    }
+    if !warnings.is_empty() { println!(); }
 
     // Step 6: Post-master visualization
     let post_paths = if !args.no_visualize && preset.visualization.enabled {
@@ -134,7 +161,7 @@ pub fn run_master(args: MasterArgs) -> anyhow::Result<()> {
     let report_path = out_dir.join(format!("{}{}_report.json", stem, args.suffix));
     report::write_json(
         &report_path, &args.input, &out_path, &preset,
-        &pre_analysis, &post_analysis, &result.filter_chain,
+        &pre_analysis, &post_analysis, &plan, &warnings,
     )?;
     println!("  {} report: {}", "✓".green(), report_path.file_name().unwrap_or_default().to_string_lossy());
 
@@ -143,7 +170,11 @@ pub fn run_master(args: MasterArgs) -> anyhow::Result<()> {
     println!("{}", "Output files:".bold().dimmed());
     println!("  {}", out_dir.display().to_string().dimmed());
     println!();
-    println!("{}", format!("done.").bold().green());
+    if warnings.is_empty() {
+        println!("{}", "done — on target.".bold().green());
+    } else {
+        println!("{}", format!("done, with {} warning(s) — see above and the report.", warnings.len()).bold().yellow());
+    }
     Ok(())
 }
 
@@ -157,7 +188,7 @@ pub fn run_analyze(args: AnalyzeArgs) -> anyhow::Result<()> {
     let ffmpeg = Ffmpeg::find()?;
 
     let step = spinner("Analyzing…");
-    let (analysis, _) = analyze::analyze(&ffmpeg, &args.input, args.verbose)?;
+    let analysis = analyze::analyze(&ffmpeg, &args.input, args.verbose)?;
     step.finish_and_clear();
 
     print_analysis_summary("analysis", &analysis);

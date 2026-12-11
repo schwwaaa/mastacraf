@@ -1,24 +1,24 @@
-# mastercraft — cheat sheet
+# mastacraf — cheat sheet
 
 ## Commands
 
 ```sh
-mastercraft master <file>                        # master with default preset
-mastercraft master <file> -p noise               # use a named preset
-mastercraft master <file> -p film -o ./out/      # specify base output directory
-mastercraft master <file> --lufs -18             # override loudness target
-mastercraft master <file> --true-peak -0.5       # override peak ceiling
-mastercraft master <file> --suffix _v2           # custom output filename suffix
-mastercraft master <file> --no-visualize         # skip spectrogram/waveform
-mastercraft master <file> --dry-run              # analyze only, write nothing
-mastercraft master <file> -v                     # verbose: print ffmpeg commands
+mastacraf master <file>                        # master with default preset
+mastacraf master <file> -p noise               # use a named preset
+mastacraf master <file> -p film -o ./out/      # specify base output directory
+mastacraf master <file> --lufs -18             # override loudness target
+mastacraf master <file> --true-peak -0.5       # override peak ceiling
+mastacraf master <file> --suffix _v2           # custom output filename suffix
+mastacraf master <file> --no-visualize         # skip spectrogram/waveform
+mastacraf master <file> --dry-run              # analyze only, write nothing
+mastacraf master <file> -v                     # verbose: print ffmpeg commands
 
-mastercraft analyze <file>                       # full analysis including extended stats
-mastercraft analyze <file> --visualize           # also generate images
-mastercraft analyze <file> --visualize -o ./viz/ # images to specific directory
+mastacraf analyze <file>                       # full analysis including extended stats
+mastacraf analyze <file> --visualize           # also generate images
+mastacraf analyze <file> --visualize -o ./viz/ # images to specific directory
 
-mastercraft presets                              # list all available presets
-mastercraft preset noise                         # print full preset to stdout
+mastacraf presets                              # list all available presets
+mastacraf preset noise                         # print full preset to stdout
 ```
 
 ---
@@ -45,7 +45,7 @@ mastered/
     track01_master_report.json
 ```
 
-With a custom base directory: `mastercraft master track.wav -o ./album/`  
+With a custom base directory: `mastacraf master track.wav -o ./album/`  
 → output goes to `./album/track/`
 
 ---
@@ -57,7 +57,7 @@ With a custom base directory: `mastercraft master track.wav -o ./album/`
 |--------------------|------------------------------------------------------------|
 | integrated loudness | Average perceived loudness. Set `target.lufs` here or above |
 | true peak          | Intersample peak ceiling. Set `target.true_peak` at or below |
-| loudness range     | Dynamic spread. Set `target.lra` at or ABOVE this value    |
+| loudness range     | Dynamic spread. Recorded; mastacraf never squeezes it      |
 
 ### Extended
 | Field              | What it means                                              |
@@ -78,7 +78,7 @@ With a custom base directory: `mastercraft master track.wav -o ./album/`
 [target]
 lufs      = -16.0    # integrated loudness. range: -32 to -9
 true_peak = -1.0     # intersample peak ceiling dBTP. range: -3.0 to -0.1
-lra       = 11.0     # loudness range LU. range: 1–20. SET AT OR ABOVE MEASURED LRA
+lra       = 11.0     # loudness range LU, for the report. Not enforced
 
 [filters]
 highpass_hz = 20.0   # remove below this Hz. 0 = disabled
@@ -90,7 +90,7 @@ threshold_db = -18.0  # engage above this level
 ratio        = 2.0    # 1.0 = off, 2.0 = gentle, 10.0 = limiting
 attack_ms    = 20.0   # slow = preserve transients
 release_ms   = 250.0  # slow = transparent
-makeup_db    = 0.0    # loudnorm controls final level anyway
+makeup_db    = 0.0    # no effect on output level: gain is set after the compressor
 knee_db      = 2.0    # 0 = hard knee, 6 = very gradual
 
 [limiter]
@@ -117,7 +117,7 @@ waveform_height    = 200
 ## Filter chain order (fixed)
 
 ```
-highpass → lowpass → compressor → limiter → loudnorm (2-pass)
+highpass → lowpass → compressor → gain to LUFS target → 4× oversampled true-peak limiter
 ```
 
 ---
@@ -141,21 +141,21 @@ highpass → lowpass → compressor → limiter → loudnorm (2-pass)
 
 ```sh
 # 1. Measure the material
-mastercraft analyze track.wav
+mastacraf analyze track.wav
 
 # 2. Note: integrated loudness, loudness range, phase correlation, spectral balance
 
 # 3. Copy a starting preset
 cp presets/default.toml presets/mypreset.toml
 
-# 4. Edit: set lufs to target, set lra >= measured lra, tune limiter
+# 4. Edit: set lufs to target, tune limiter; check warnings in the report
 #    Edit [meta].name to match filename
 
 # 5. Test without writing
-mastercraft master track.wav -p mypreset --dry-run
+mastacraf master track.wav -p mypreset --dry-run
 
 # 6. Run and inspect report
-mastercraft master track.wav -p mypreset
+mastacraf master track.wav -p mypreset
 cat mastered/track/track_master_report.json | grep -E "lra|lufs|crest"
 ```
 
@@ -166,7 +166,8 @@ cat mastered/track/track_master_report.json | grep -E "lra|lufs|crest"
 ```
 1. ./presets/<n>.toml          (working directory — use this)
 2. <exe dir>/presets/<n>.toml  (bundled install)
-3. ~/.config/mastercraft/presets/<n>.toml
+3. your config folder: macOS ~/Library/Application Support/mastacraf/presets/<n>.toml,
+   Linux ~/.config/mastacraf/presets/<n>.toml, Windows %APPDATA%\mastacraf\presets\<n>.toml
 ```
 
 ---

@@ -1187,7 +1187,8 @@
                 <h3>What it does</h3>
                 <ul>
                     <li>Measures integrated loudness (LUFS), true peak, loudness range, RMS, crest factor, dynamic range, DC offset, phase correlation, and spectral balance</li>
-                    <li>Applies a configurable filter chain: high-pass, optional low-pass, optional compression, peak limiting, two-pass EBU R128 loudness normalization</li>
+                    <li>Applies a configurable filter chain: high-pass, optional low-pass, optional compression, gain to your EBU R128 loudness target, and an oversampled true-peak limiter</li>
+                    <li>Checks every finished master against your targets and warns, on screen and in the report, if it missed</li>
                     <li>Outputs all files for a track into a dedicated subfolder named after the track stem</li>
                     <li>Generates before/after spectrogram and waveform images</li>
                     <li>Writes a JSON report with all measurements, the exact FFmpeg filter string, and input/output delta</li>
@@ -1205,17 +1206,16 @@
             <section class="doc-section" id="how-it-works">
                 <h1>How it works</h1>
 
-                <h2>The two-pass loudnorm process <a href="#how-it-works" class="h-anchor">#</a></h2>
-                <p>The core of every master run is FFmpeg's <code>loudnorm</code> filter, run twice.</p>
-                <p><strong>Pass 1 (analysis):</strong> The entire file is decoded and fed through loudnorm in measurement-only mode. No audio is written. The filter outputs a JSON block containing the file's measured integrated loudness, true peak, loudness
-                    range, and threshold.</p>
-                <p><strong>Pass 2 (processing):</strong> The file is decoded again through the full filter chain. The loudnorm filter on this pass receives the pass-1 measurements and applies a linear gain adjustment. Because it has full-file measurements,
-                    it can apply a precise, artifact-free gain change.</p>
+                <h2>How the loudness target is reached <a href="#how-it-works" class="h-anchor">#</a></h2>
+                <p><strong>1. Measure after the shaping filters.</strong> The high-pass, low-pass and compressor change loudness, so mastacraf measures the loudness (EBU R128) of the signal <em>after</em> them. The gain needed is <code>target.lufs</code> minus that measurement.</p>
+                <p><strong>2. Gain, then a true-peak limiter.</strong> The gain is applied, then a limiter holds peaks just under <code>target.true_peak</code>. The limiter runs at 4× the sample rate, so it catches the peaks that form between samples on playback (true peaks), not only the samples themselves.</p>
+                <p><strong>3. Check and correct.</strong> The whole chain is measured again. If limiting pulled the loudness off target — typical of quiet music with sharp hits — mastacraf searches for the gain that lands within 0.5 LU, measuring each try.</p>
+                <p><strong>4. Render once, then verify.</strong> The file is written with the final chain and measured again. A miss of more than 1 LU, a peak over the ceiling, or more than 6 dB of limiting is reported as a warning.</p>
                 <div class="callout warn">
                     <span class="callout-icon">⚠</span>
                     <div class="callout-body">
-                        <div class="callout-title">Single-pass loudnorm will miss the target</div>
-                        Single-pass loudnorm estimates in real time and will overshoot or undershoot depending on the material's dynamic structure. Two-pass always hits the target.
+                        <div class="callout-title">Why not FFmpeg's loudnorm?</div>
+                        Up to v0.1, mastacraf ended the chain with <code>loudnorm</code> using measurements of the raw input. When the gain would push peaks over the ceiling, loudnorm silently switched modes and could miss the target by 10 LU or more. Since v0.2 the gain is set and checked by mastacraf itself.
                     </div>
                 </div>
 
@@ -1410,7 +1410,7 @@ mastacraf master track.wav --suffix _2024_v1
             <!-- CLI ANALYZE -->
             <section class="doc-section" id="cli-analyze">
                 <h1>CLI — analyze</h1>
-                <p>Runs full analysis: loudnorm pass 1 + extended passes. Prints all measurements. No audio written.</p>
+                <p>Runs full analysis: the EBU R128 loudness measurement + extended passes. Prints all measurements. No audio written.</p>
 
                 <div class="code-block-wrap">
                     <div class="code-header"><span class="code-lang">usage</span></div>
@@ -1515,7 +1515,7 @@ mastacraf preset film > mybase.toml   # copy as starting point</code></pre>
                                 <div class="code-header"><span class="code-lang">bash</span><button class="copy-btn" onclick="copyCode(this)">copy</button></div>
                                 <pre><code class="language-bash">mastacraf analyze track.wav</code></pre>
                             </div>
-                            <p>Note every value. Specifically: <strong>integrated loudness</strong> (how far loudnorm will push gain), <strong>loudness range</strong> (your floor for <code>target.lra</code>), <strong>crest factor</strong> (determines limiter
+                            <p>Note every value. Specifically: <strong>integrated loudness</strong> (how far the gain will push the signal), <strong>loudness range</strong> (how much the level moves; compare with the master's), <strong>crest factor</strong> (determines limiter
                                 attack setting), <strong>phase correlation</strong> (negative or very low means a mix problem, not a mastering problem), <strong>spectral balance</strong> (informs whether highpass matters).</p>
                         </div>
                     </div>
@@ -1610,8 +1610,7 @@ mastacraf preset film > mybase.toml   # copy as starting point</code></pre>
                                 <pre><code class="language-bash">mastacraf master track.wav -p mypreset
 cat mastered/track/track_master_report.json</code></pre>
                             </div>
-                            <p>Check the <code>delta</code> section. <code>lra_change</code> should be near zero or slightly positive. A large negative value (e.g. <code>-4</code>) means <code>target.lra</code> is set too low — loudnorm is compressing your
-                                dynamics. Raise it and re-run.</p>
+                            <p>Check <code>warnings</code> first: an empty list means the master hit its targets. Then the <code>delta</code> section: a large negative <code>lra_change</code> (e.g. <code>-4</code>) means the limiter is flattening your dynamics — see <code>limiter_peak_reduction_db</code>. Lower <code>target.lufs</code> and re-run.</p>
                         </div>
                     </div>
                 </div>
@@ -1620,7 +1619,7 @@ cat mastered/track/track_master_report.json</code></pre>
             <!-- PRESET FIELD REFERENCE -->
             <section class="doc-section" id="ref-target">
                 <h1>Preset field reference — [target]</h1>
-                <p>These three values define the loudness signature of the master. They are all direct inputs to FFmpeg's <code>loudnorm</code> filter on pass 2.</p>
+                <p>These three values define the loudness signature of the master. <code>lufs</code> sets the gain, <code>true_peak</code> sets the limiter's ceiling, and <code>lra</code> is recorded for the report.</p>
 
                 <div class="field-block">
                     <div class="field-header">
@@ -1629,7 +1628,7 @@ cat mastered/track/track_master_report.json</code></pre>
                         <span class="field-default">default: -16.0</span>
                     </div>
                     <div class="field-body">
-                        Integrated loudness target in LUFS. The loudnorm filter adjusts overall gain to hit this value. Lower = quieter master with more headroom. This does not affect relative dynamics within the track — it shifts the overall gain only.
+                        Integrated loudness target in LUFS. mastacraf sets the gain to hit this within 0.5 LU and warns if the finished file is more than 1 LU off. Lower = quieter master with more headroom. This does not affect relative dynamics within the track — it shifts the overall gain only.
                         <div class="field-range">Range: −32.0 to −9.0</div>
                     </div>
                 </div>
@@ -1641,7 +1640,7 @@ cat mastered/track/track_master_report.json</code></pre>
                         <span class="field-default">default: -1.0</span>
                     </div>
                     <div class="field-body">
-                        Ceiling for intersample peaks in dBTP. Both the limiter and loudnorm enforce this. Intersample peaks occur when a DAC reconstructs the waveform between samples — a file where no sample exceeds 0 dBFS can still clip on playback. Never set this to 0.0.
+                        Ceiling for intersample peaks in dBTP. The oversampled limiter holds peaks 0.3 dB under it, and the finished file is checked against it. Intersample peaks occur when a DAC reconstructs the waveform between samples — a file where no sample exceeds 0 dBFS can still clip on playback. Never set this to 0.0.
                         <div class="field-range">Range: −3.0 to −0.1</div>
                     </div>
                 </div>
@@ -1653,12 +1652,7 @@ cat mastered/track/track_master_report.json</code></pre>
                         <span class="field-default">default: 11.0</span>
                     </div>
                     <div class="field-body">
-                        Loudness range target in Loudness Units. <strong>This is the most important value to get right.</strong> The loudnorm filter attempts to fit the material's dynamic range into this target. If the material's natural LRA exceeds the
-                        target, loudnorm compresses dynamics to fit — silently, with no warning. Set at or above the value reported by <code>mastacraf analyze</code>.
-                        <div class="callout warn" style="margin-top:10px">
-                            <span class="callout-icon">⚠</span>
-                            <div class="callout-body">If measured LRA is 14 LU and you set <code>lra = 8</code>, loudnorm compresses 6 LU of your dynamic range away. Check <code>delta.lra_change</code> in the report after every master run.</div>
-                        </div>
+                        Loudness range in Loudness Units. <strong>Recorded, not enforced:</strong> mastacraf changes overall gain and limits peaks; it never squeezes the loudness range to fit a number. Compare the before and after values in the report to see what the limiter did.
                         <div class="field-range">Range: 1.0 to 20.0</div>
                     </div>
                 </div>
@@ -1674,7 +1668,7 @@ cat mastered/track/track_master_report.json</code></pre>
                         <span class="field-default">default: 20.0</span>
                     </div>
                     <div class="field-body">
-                        Removes all audio below this frequency. Content below 20 Hz is inaudible but contributes to loudnorm energy measurements and occupies limiter headroom. A 20 Hz highpass is transparent to all audible content. For abstract/noise music where sub-bass is
+                        Removes all audio below this frequency. Content below 20 Hz is inaudible but contributes to measured loudness and occupies limiter headroom. A 20 Hz highpass is transparent to all audible content. For abstract/noise music where sub-bass is
                         compositional, lower to 12 Hz. Set to 0 to disable entirely.
                         <div class="field-range">Range: 0 (disabled) to 120.0</div>
                     </div>
@@ -1740,7 +1734,7 @@ cat mastered/track/track_master_report.json</code></pre>
 
                 <div class="field-block">
                     <div class="field-header"><span class="field-name">makeup_db</span><span class="field-type">float</span><span class="field-default">default: 0.0</span></div>
-                    <div class="field-body">Gain added after compression. The loudnorm stage normalizes the final level regardless — makeup gain here effectively shifts the operating threshold, not the output level.
+                    <div class="field-body">Gain added after compression. Loudness is measured after the compressor and the gain stage sets the final level, so makeup gain has no effect on the output level.
                         <div class="field-range">Range: 0.0 to 24.0</div>
                     </div>
                 </div>
@@ -2090,17 +2084,17 @@ cat mastered/track/track_master_report.json</code></pre>
                             </tr>
                             <tr>
                                 <td>4 — Gain staging</td>
-                                <td>Gain delta is calculated to bring integrated loudness to <code>target.lufs</code>. Two-pass EBU R128 loudnorm is applied.</td>
-                                <td><code>[target].lufs</code>, <code>[target].lra</code></td>
+                                <td>Loudness is measured after the shaping filters; gain is set to bring it to <code>target.lufs</code>, then corrected after limiting.</td>
+                                <td><code>[target].lufs</code></td>
                             </tr>
                             <tr>
                                 <td>5 — Limiter</td>
-                                <td>Peak limiter applied with configured attack and release. Ceiling set from <code>target.true_peak</code>.</td>
+                                <td>4× oversampled true-peak limiter with configured attack and release. Ceiling set from <code>target.true_peak</code>.</td>
                                 <td><code>[limiter]</code></td>
                             </tr>
                             <tr>
                                 <td>6 — Export</td>
-                                <td>Output WAV is written. Report JSON and visualization images are generated.</td>
+                                <td>Output is written and measured; any miss becomes a warning. Report JSON and visualization images are generated.</td>
                                 <td><code>[output]</code>, <code>[visualization]</code></td>
                             </tr>
                         </tbody>
@@ -2120,9 +2114,9 @@ cat mastered/track/track_master_report.json</code></pre>
                     <span class="pipe-arrow">→</span>
                     <div class="pipe-step disabled">compressor (opt)</div>
                     <span class="pipe-arrow">→</span>
-                    <div class="pipe-step">limiter</div>
+                    <div class="pipe-step">gain</div>
                     <span class="pipe-arrow">→</span>
-                    <div class="pipe-step">loudnorm</div>
+                    <div class="pipe-step">4× true-peak limiter</div>
                 </div>
 
                 <p>Built in <code>src/pipeline/process.rs</code>, function <code>build_filter_chain()</code>. Disabled stages are omitted entirely from the FFmpeg filter graph — they have zero overhead.</p>
@@ -2130,7 +2124,7 @@ cat mastered/track/track_master_report.json</code></pre>
                 <h2>Example output <a href="#filter-chain" class="h-anchor">#</a></h2>
                 <div class="code-block-wrap">
                     <div class="code-header"><span class="code-lang">ffmpeg -af value (default preset)</span></div>
-                    <pre><code class="language-text">highpass=f=20.0,alimiter=level_in=1:level_out=0.891251:limit=0.891251:attack=5.0:release=50.0:asc=1,loudnorm=I=-16.0:TP=-1.0:LRA=11.0:measured_I=-18.43:measured_LRA=14.2:measured_TP=-2.1:measured_thresh=-28.7:offset=0.0:linear=true:print_format=summary</code></pre>
+                    <pre><code class="language-text">highpass=f=20.0,volume=4.63dB,aresample=176400,alimiter=limit=0.860994:attack=5.0:release=50.0:level=0:latency=1,aresample=44100</code></pre>
                 </div>
 
                 <h2>Viewing the chain used <a href="#filter-chain" class="h-anchor">#</a></h2>
@@ -2141,7 +2135,7 @@ cat mastered/track/track_master_report.json  # stored in report</code></pre>
                 </div>
 
                 <h2>True peak conversion <a href="#filter-chain" class="h-anchor">#</a></h2>
-                <p>The limiter's <code>level_out</code> takes linear amplitude. The tool converts <code>target.true_peak</code> from dBTP automatically: <code>linear = 10 ^ (true_peak / 20)</code></p>
+                <p>The limiter's <code>limit</code> takes linear amplitude. The tool converts <code>target.true_peak</code> minus a 0.3 dB margin automatically: <code>linear = 10 ^ (dBTP / 20)</code></p>
                 <div class="table-wrap">
                     <table>
                         <thead>
@@ -2223,7 +2217,7 @@ cat mastered/track/track_master_report.json  # stored in report</code></pre>
                 </div>
                 <p><strong>Stacked spectrogram:</strong> Frequency content and brightness should be similar top and bottom. A band brighter in the bottom (post) image gained energy at those frequencies. Non-uniform differences — some bands brighter, some
                     darker — indicate the compressor or limiter shaped specific moments rather than applying clean linear gain.</p>
-                <p><strong>Stacked waveform:</strong> Envelope shape should look similar. A noticeably different envelope in the post (bottom) image means <code>target.lra</code> is set too low and loudnorm is compressing dynamics to fit.</p>
+                <p><strong>Stacked waveform:</strong> Envelope shape should look similar. A noticeably different envelope in the post (bottom) image means the limiter or compressor is working hard; check <code>limiter_peak_reduction_db</code> in the report.</p>
 
                 <h2>Diff image (<code>_diff_spectrogram.png</code>, <code>_diff_waveform.png</code>) <a href="#visualizations" class="h-anchor">#</a></h2>
                 <p>Absolute pixel difference between pre and post, contrast-amplified and saturation-boosted. <strong>Black = no change. Bright = change.</strong></p>
@@ -2247,7 +2241,7 @@ cat mastered/track/track_master_report.json  # stored in report</code></pre>
                             </tr>
                             <tr>
                                 <td>Bright uniform region</td>
-                                <td>Significant change — limiter peak, loudnorm gain, or compressor.</td>
+                                <td>Significant change — limiter peak, gain change, or compressor.</td>
                             </tr>
                             <tr>
                                 <td>Yellow-tinted bright region</td>
@@ -2263,7 +2257,7 @@ cat mastered/track/track_master_report.json  # stored in report</code></pre>
                             </tr>
                             <tr>
                                 <td>Dense uniform brightness (waveform diff)</td>
-                                <td>Large, clean linear gain change from loudnorm — expected.</td>
+                                <td>Large, clean gain change — expected.</td>
                             </tr>
                             <tr>
                                 <td>Nearly black waveform diff, faint glow</td>
@@ -2309,7 +2303,10 @@ cat mastered/track/track_master_report.json  # stored in report</code></pre>
     }
   },
   "post_analysis": { ... same structure ... },
-  "filter_chain": "highpass=f=20.0,alimiter=...,loudnorm=...",
+  "filter_chain": "highpass=f=20.0,volume=2.43dB,aresample=176400,alimiter=...,aresample=44100",
+  "gain_db": 2.43,
+  "limiter_peak_reduction_db": 0.0,
+  "warnings": [],
   "delta": {
     "lufs_change": 2.4,
     "true_peak_change": 1.8,
@@ -2514,8 +2511,7 @@ mastacraf master track.wav --preset default</code></pre>
 
                 <div class="field-block">
                     <div class="field-header"><span class="field-name">Output louder or quieter than expected</span></div>
-                    <div class="field-body">Check the report's <code>delta.lufs_change</code>. If it does not match <code>target.lufs − pre.integrated_lufs</code>, the pass-1 JSON was not correctly parsed. Run with <code>--verbose</code> and inspect the raw loudnorm JSON in
-                        FFmpeg's stderr output.</div>
+                    <div class="field-body">Check <code>warnings</code> and <code>gain_db</code> in the report. The gain is set from loudness measured after the high-pass and compressor, so it won't always equal <code>target.lufs − pre.integrated_lufs</code>. Run with <code>--verbose</code> to see every FFmpeg command.</div>
                 </div>
 
                 <div class="field-block">
